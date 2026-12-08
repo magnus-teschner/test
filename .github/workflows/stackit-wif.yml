@@ -1,0 +1,37 @@
+# IAM block demo: GitHub job gets a STACKIT token for the bootcamp pipeline SA without any secret.
+name: stackit-wif
+on: workflow_dispatch
+jobs:
+  token:
+    runs-on: ubuntu-latest
+    environment: test                 # -> sub = repo:magnus-teschner/test:environment:test
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: GitHub OIDC token (claims)
+        run: |
+          JWT=$(curl -sf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.accounts.stackit.cloud" | jq -r .value)
+          echo "$JWT" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq '{iss,aud,sub,repository,repository_id,environment,actor}'
+          echo "JWT=$JWT" >> "$GITHUB_ENV"
+      - name: Exchange for a STACKIT token (WIF)
+        run: |
+          RESP=$(curl -s https://accounts.stackit.cloud/oauth/v2/token \
+            -d grant_type=client_credentials \
+            -d client_assertion_type=urn:schwarz:params:oauth:client-assertion-type:workload-jwt \
+            --data-urlencode "client_assertion=$JWT" \
+            -d client_id=pipeline-jua3ofi8@sa.stackit.cloud)
+          AT=$(echo "$RESP" | jq -r '.access_token // empty'); [ -n "$AT" ] || { echo "$RESP"; exit 1; }
+          echo "::add-mask::$AT"
+          echo "$AT" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq '{iss, email, sub, exp}'
+          echo "STACKIT_ACCESS_TOKEN=$AT" >> "$GITHUB_ENV"
+      - name: Allowed (custom role) vs. denied
+        run: |
+          P=39c9f8f8-19dc-4120-b20d-f0a856e24df0
+          echo "security groups (allowed):"
+          curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $STACKIT_ACCESS_TOKEN" \
+            https://iaas.api.stackit.cloud/v2/projects/$P/regions/eu01/security-groups
+          echo "servers (not in the role -> 403):"
+          curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $STACKIT_ACCESS_TOKEN" \
+            https://iaas.api.stackit.cloud/v2/projects/$P/regions/eu01/servers
